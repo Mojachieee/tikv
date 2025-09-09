@@ -69,24 +69,31 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for RawCompareAndSwap {
         )?;
 
         let (pr, lock_guards) = if old_value == previous_value {
-            let raw_value = RawValue {
-                user_value: value,
-                expire_ts: ttl_to_expire_ts(self.ttl),
-                is_delete: false,
-            };
-            let encoded_raw_value = match_template_api_version!(
-                API,
-                match self.api_version {
-                    ApiVersion::API => API::encode_raw_value_owned(raw_value),
+            if value.is_empty() {
+                // If new value is empty/null, delete the entry
+                if let Some(ref raw_ext) = raw_ext {
+                    key = key.append_ts(raw_ext.ts);
                 }
-            );
-
-            if let Some(ref raw_ext) = raw_ext {
-                key = key.append_ts(raw_ext.ts);
+                let m = Modify::Delete(cf, key);
+                data.push(m);
+            } else {
+                let raw_value = RawValue {
+                    user_value: value,
+                    expire_ts: ttl_to_expire_ts(self.ttl),
+                    is_delete: false,
+                };
+                let encoded_raw_value = match_template_api_version!(
+                    API,
+                    match self.api_version {
+                        ApiVersion::API => API::encode_raw_value_owned(raw_value),
+                    }
+                );
+                if let Some(ref raw_ext) = raw_ext {
+                    key = key.append_ts(raw_ext.ts);
+                }
+                let m = Modify::Put(cf, key, encoded_raw_value);
+                data.push(m);
             }
-
-            let m = Modify::Put(cf, key, encoded_raw_value);
-            data.push(m);
             (
                 ProcessResult::RawCompareAndSwapRes {
                     previous_value: old_value,
@@ -287,5 +294,54 @@ mod tests {
                 &encoded_key
             );
         }
+    }
+
+     #[test]
+    fn test_cas_delete_on_empty_value() {
+        test_kv_format_impl!(test_cas_delete_on_empty_value_impl);
+    }
+
+    fn test_cas_delete_on_empty_value_impl<F: KvFormat>() {
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let ts_provider = super::super::test_util::gen_ts_provider(F::TAG);
+        let cm = concurrency_manager::ConcurrencyManager::new(1.into());
+        let key = b"delete_key";
+        let encoded_key = F::encode_raw_key(key, None);
+
+        // First, put a value
+        let cmd = RawCompareAndSwap::new(
+            CF_DEFAULT,
+            encoded_key.clone(),
+            None,
+            b"to_be_deleted".to_vec(),
+            0,
+            F::TAG,
+            Context::default(),
+        );
+        let (prev_val, succeed) = 
+            sched_command(&mut engine, cm.clone(), cmd, ts_provider.clone()).unwrap();
+        assert!(prev_val.is_none());
+        assert!(succeed);
+
+        // Now, CAS with previous_value = Some("to_be_deleted"), new value = empty, should delete
+        let cmd = RawCompareAndSwap::new(
+            CF_DEFAULT,
+            encoded_key.clone(),
+            Some(b"to_be_deleted".to_vec()),
+            vec![], // empty value means delete
+            0,
+            F::TAG,
+            Context::default(),
+        );
+        let (prev_val, succeed) = 
+            sched_command(&mut engine, cm.clone(), cmd, ts_provider.clone()).unwrap();
+        assert_eq!(prev_val, Some(b"to_be_deleted".to_vec()));
+        assert!(succeed);
+
+        // The key should now be gone
+        let snap = engine.snapshot(Default::default()).unwrap();
+        let store = RawStore::new(snap, F::TAG);
+        let got = store.raw_get_key_value(CF_DEFAULT, &encoded_key, &mut Statistics::default()).unwrap();
+        assert!(got.is_none());
     }
 }
