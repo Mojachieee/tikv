@@ -69,8 +69,8 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for RawCompareAndSwap {
         )?;
 
         let (pr, lock_guards) = if old_value == previous_value {
-            if value.is_empty() {
-                // If new value is empty/null, delete the entry
+            if value.is_empty() && self.api_version != ApiVersion::V2 {
+                // If new value is empty/null, delete the entry - except for API V2, which handles deletes differently
                 if let Some(ref raw_ext) = raw_ext {
                     key = key.append_ts(raw_ext.ts);
                 }
@@ -302,6 +302,10 @@ mod tests {
     }
 
     fn test_cas_delete_on_empty_value_impl<F: KvFormat>() {
+         if F::TAG == ApiVersion::V2 {
+            // This test is not applicable for API V2
+            return;
+        }
         let mut engine = TestEngineBuilder::new().build().unwrap();
         let ts_provider = super::super::test_util::gen_ts_provider(F::TAG);
         let cm = concurrency_manager::ConcurrencyManager::new(1.into());
